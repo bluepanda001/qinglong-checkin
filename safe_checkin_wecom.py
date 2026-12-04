@@ -64,7 +64,7 @@ except Exception:
     cffi_requests = None
 
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -718,98 +718,30 @@ def _extract_formhash(html: str) -> str:
     return ""
 
 
-def _rotl8(x: int, n: int) -> int:
-    x &= 0xFF
-    n &= 7
-    return ((x << n) & 0xFF) | (x >> (8 - n))
-
-
-def _rotr8(x: int, n: int) -> int:
-    x &= 0xFF
-    n &= 7
-    return (x >> n) | ((x << (8 - n)) & 0xFF)
-
-
-def _decode_enshan_challenge(html: str) -> str:
-    """Decode the current local JS cookie challenge without executing JavaScript."""
-    arr_m = re.search(r"oo\s*=\s*\[([^\]]+)\]", html)
-    if not arr_m:
-        return ""
-    tokens = re.findall(r"0x[0-9a-fA-F]+|\d+", arr_m.group(1))
-    arr = [int(x, 16) if x.lower().startswith("0x") else int(x) for x in tokens]
-    if len(arr) < 6:
-        return ""
-
-    wi_m = re.search(r'setTimeout\(["\']\w+\((\d+)\)["\']', html)
-    if not wi_m:
-        wi_m = re.search(r"\b\w+\((\d+)\)", html)
-    if not wi_m:
-        return ""
-    wi = int(wi_m.group(1))
-
-    p1 = re.search(
-        r"qo\s*=\s*(\d+);\s*do\{.*?oo\[qo\]=\(-oo\[qo\]\)&0xff;.*?"
-        r"oo\[qo\]=\(\(\(oo\[qo\]>>(\d+)\)\|\(\(oo\[qo\]<<(\d+)\)&0xff\)\)\-(\d+)\)&0xff;.*?"
-        r"\}\s*while\(--qo>=2\);",
-        html,
-        re.S,
+def _enshan_response_error(response: requests.Response, stage: str) -> str:
+    text = response.text.lower()
+    challenge_markers = (
+        "cf_app_waf", "waf-nc-h5-mask", "滑动验证页面", "请完成以下操作，验证您是真人",
     )
-    p2 = re.search(
-        r"qo\s*=\s*(\d+);\s*do\s*\{[^}]*oo\[qo\]\s*=\s*\(oo\[qo\]\s*-\s*oo\[qo\s*-\s*1\]\)\s*&\s*0xff;[^}]*\}\s*while\s*\(\s*--\s*qo\s*>=\s*3\s*\)",
-        html,
-        re.S,
-    )
-    block = re.search(r"qo\s*=\s*1;\s*for\s*\(.*?\)\s*\{(.*?)\}\s*po\s*=", html, re.S)
-    if not (p1 and p2 and block):
-        return ""
+    if any(marker in text for marker in challenge_markers):
+        return "恩山要求完成安全验证，请在官方签到页人工处理"
 
-    upper_m = re.search(r"qo\s*>\s*(\d+)\)\s*break", block.group(1))
-    assign_m = re.search(r"oo\[qo\]\s*=\s*(.+?);", block.group(1), re.S)
-    if not (upper_m and assign_m):
-        return ""
-
-    adds = [int(x) for x in re.findall(r"\+\s*(\d+)", assign_m.group(1))]
-    shifts_raw = re.findall(r"<<\s*(\d+)|>>\s*(\d+)", assign_m.group(1))
-    shifts = [int(a or b) for a, b in shifts_raw if (a or b)]
-    if len(adds) < 2 or len(shifts) < 1:
-        return ""
-
-    mod_m = re.search(r"qo\s*%\s*(\d+)", html)
-    mod_skip = int(mod_m.group(1)) if mod_m else 7
-
-    loop1_start, sr, sl, sub = map(int, p1.groups())
-    loop2_start = int(p2.group(1))
-    loop3_upper = int(upper_m.group(1))
-    add1, add2 = adds[0], adds[1]
-    rot_l = shifts[0]
-
-    last = len(arr) - 1
-    q = min(loop1_start, last - 1)
-    while q >= 2:
-        arr[q] = (-arr[q]) & 0xFF
-        if sr + sl == 8:
-            arr[q] = (_rotr8(arr[q], sr) - sub) & 0xFF
-        else:
-            arr[q] = (((arr[q] >> sr) | ((arr[q] << sl) & 0xFF)) - sub) & 0xFF
-        q -= 1
-
-    q = min(loop2_start, last - 2)
-    while q >= 3:
-        arr[q] = (arr[q] - arr[q - 1]) & 0xFF
-        q -= 1
-
-    for q in range(1, min(loop3_upper, last - 1) + 1):
-        arr[q] = _rotl8((arr[q] + add1 + add2) & 0xFF, rot_l)
-
-    decoded = "".join(
-        chr((arr[q] ^ (wi & 0xFF)) & 0xFF)
-        for q in range(1, last)
-        if q % mod_skip != 0
-    )
-    cookie_m = re.search(r"document\.cookie\s*=\s*[\"']([^\"']+)[\"']", decoded)
-    if not cookie_m:
-        return ""
-    return cookie_m.group(1).split(";", 1)[0].strip()
+    status = response.status_code
+    if 300 <= status < 400:
+        try:
+            target = urlparse(urljoin(ENSHAN_SIGN_PAGE, response.headers.get("Location", "")))
+        except ValueError:
+            return f"{stage}返回无效重定向（HTTP {status}）"
+        if target.scheme == "https" and target.hostname == OFFICIAL_HOSTS["enshan"]:
+            query = parse_qs(target.query)
+            if target.path.endswith("/member.php") and query.get("mod") == ["logging"]:
+                return "恩山登录已失效，请更新 Cookie"
+        return f"{stage}遇到重定向（HTTP {status}）"
+    if status == 401:
+        return "恩山登录已失效，请更新 Cookie"
+    if status != 200:
+        return f"{stage}返回 HTTP {status}"
+    return ""
 
 
 class EnshanClient:
@@ -825,79 +757,42 @@ class EnshanClient:
         )
         self.formhash = ""
 
-    def _sync(self):
-        self.session.headers["Cookie"] = self.cookie
-
     def _merge_response_cookies(self, response):
         for k, v in response.cookies.items():
             self.cookie = _cookie_upsert(self.cookie, f"{k}={v}")
-        self._sync()
-
-    def _get(self, url: str, **kwargs):
-        r = requests_call(self.session, "GET", url, "enshan", **kwargs)
-        self._merge_response_cookies(r)
-        return r
-
-    def _post(self, url: str, **kwargs):
-        r = requests_call(self.session, "POST", url, "enshan", **kwargs)
-        self._merge_response_cookies(r)
-        return r
+        self.session.headers["Cookie"] = self.cookie
 
     def prepare(self) -> tuple[bool, str]:
-        # 1) Sign page first: it has the current formhash and may expose a local JS cookie challenge.
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": ENSHAN_FORUM,
+        }
         try:
-            r = self._get(
-                ENSHAN_SIGN_PAGE,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "zh-CN,zh;q=0.9",
-                    "Cookie": self.cookie,
-                    "Referer": ENSHAN_FORUM,
-                },
-            )
-        except Exception:
-            r = None
+            for url in (ENSHAN_SIGN_PAGE, ENSHAN_FORUM):
+                response = requests_call(
+                    self.session, "GET", url, "enshan", headers=headers, allow_redirects=False,
+                )
+                problem = _enshan_response_error(response, "恩山签到页")
+                if problem:
+                    return False, problem
 
-        if r is not None:
-            self.formhash = _extract_formhash(r.text)
-            if self.formhash:
-                return True, "ok"
+                user_id = re.search(r"""\bdiscuz_uid\s*=\s*['"]?(\d+)""", response.text)
+                if user_id and not user_id.group(1).lstrip("0"):
+                    return False, "恩山当前未登录，请更新 Cookie"
 
-            # Current Enshan WAF challenge can be solved locally by decoding its JS-generated cookie.
-            challenge_cookie = _decode_enshan_challenge(r.text)
-            if challenge_cookie:
-                self.cookie = _cookie_upsert(self.cookie, challenge_cookie)
-                self._sync()
-                try:
-                    r2 = self._get(
-                        ENSHAN_SIGN_PAGE,
-                        headers={
-                            "User-Agent": USER_AGENT,
-                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                            "Accept-Language": "zh-CN,zh;q=0.9",
-                            "Cookie": self.cookie,
-                            "Referer": ENSHAN_FORUM,
-                        },
-                    )
-                    self.formhash = _extract_formhash(r2.text)
+                has_logout_link = re.search(
+                    r"""href\s*=\s*['"][^'"]*member\.php\?[^'"]*\baction=logout\b""",
+                    response.text,
+                    re.I,
+                )
+                if user_id or has_logout_link:
+                    self.formhash = _extract_formhash(response.text)
                     if self.formhash:
+                        self._merge_response_cookies(response)
                         return True, "ok"
-                except Exception:
-                    pass
-
-        # 2) Fallback to forum page.
-        try:
-            rf = self._get(ENSHAN_FORUM)
-            if rf.status_code == 200:
-                self.formhash = _extract_formhash(rf.text)
-                if self.formhash:
-                    return True, "ok"
-            if rf.status_code in (401, 403, 521):
-                return False, f"恩山返回 HTTP {rf.status_code}，Cookie/WAF 状态需要更新"
-        except Exception as exc:
-            return False, f"准备签到失败: {type(exc).__name__}"
-        return False, "未获取到 formhash，Cookie 可能失效或页面结构已变化"
+        except requests.RequestException as exc:
+            return False, f"读取恩山签到页失败（{type(exc).__name__}）"
+        return False, "未能在恩山页面确认已登录状态和签到表单"
 
     def sign(self) -> tuple[bool, str]:
         ok, msg = self.prepare()
@@ -905,47 +800,41 @@ class EnshanClient:
             return False, msg
 
         headers = {
-            "User-Agent": USER_AGENT,
             "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Accept-Language": "zh-CN,zh;q=0.9",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             "X-Requested-With": "XMLHttpRequest",
             "Origin": "https://www.right.com.cn",
             "Referer": ENSHAN_SIGN_PAGE,
-            "Cookie": self.cookie,
         }
         try:
-            r = self._post(ENSHAN_SIGN_API, headers=headers, data={"formhash": self.formhash})
-            if r.status_code in (401, 403, 521):
-                return False, f"HTTP {r.status_code}，Cookie/WAF 状态需要更新"
-            if r.status_code != 200:
-                return False, f"签到接口 HTTP {r.status_code}"
+            response = requests_call(
+                self.session, "POST", ENSHAN_SIGN_API, "enshan",
+                headers=headers, data={"formhash": self.formhash}, allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            return False, f"恩山签到请求失败（{type(exc).__name__}）"
 
-            try:
-                data = r.json()
-            except Exception:
-                data = {}
+        problem = _enshan_response_error(response, "恩山签到接口")
+        if problem:
+            return False, problem
+        try:
+            data = response.json()
+        except ValueError:
+            return False, "恩山签到结果无法确认"
+        if not isinstance(data, dict):
+            return False, "恩山签到结果无法确认"
 
-            message = ""
-            success = False
-            status = None
-            if isinstance(data, dict):
-                message = compact_text(data.get("message"))
-                success = data.get("success") is True
-                status = data.get("status")
-            if success or status in (1, "1", "success", True):
-                return True, message or "签到成功"
-            if "已签到" in message or "已经签到" in message:
-                return True, message
-            if "成功" in message:
-                return True, message
-
-            text = compact_text(r.text)
-            if "已签到" in text or "已经签到" in text or "签到成功" in text:
-                return True, "今日已签到" if "已签到" in text else "签到成功"
-            return False, message or "签到结果无法确认"
-        except Exception as exc:
-            return False, f"签到请求失败: {type(exc).__name__}"
+        message = str(data.get("message") or "").strip()
+        if re.fullmatch(r"(?:您)?(?:今天|今日)?(?:已经|已)签到(?:过)?(?:了)?[。！!.]?", message):
+            self._merge_response_cookies(response)
+            return True, "今日已签到"
+        success = data.get("success")
+        if success is True or ("success" not in data and data.get("status") in (1, "1", "success")):
+            self._merge_response_cookies(response)
+            return True, "签到成功"
+        if success is False:
+            return False, "恩山签到接口返回失败"
+        return False, "恩山签到结果无法确认"
 
     def close(self):
         self.session.close()
@@ -957,9 +846,8 @@ def enshan_checkin(cookie: str, account: int, state: Optional[dict] = None) -> R
     client = EnshanClient(runtime_cookie)
     try:
         ok, msg = client.sign()
-        # Persist any Set-Cookie / locally refreshed WAF cookie for the next day.
-        # The file is local-only (0600) and is never included in logs or notifications.
-        _persist_enshan_cookie(cookie, client.cookie, account, state)
+        if ok:
+            _persist_enshan_cookie(cookie, client.cookie, account, state)
         return Result("恩山", account, ok, "success" if ok else "fail", msg)
     finally:
         client.close()
