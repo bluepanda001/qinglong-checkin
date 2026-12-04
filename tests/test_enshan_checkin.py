@@ -1,4 +1,6 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,12 +22,14 @@ CHALLENGE_PAGE = '<script>var appkey = "CF_APP_WAF";</script><div id="waf-nc-h5-
 COOKIE = "auth=test-auth; saltkey=test-salt"
 
 
-def response(body="", status=200, location=None):
+def response(body="", status=200, location=None, headers=None):
     reply = Response()
     reply.status_code = status
     reply._content = body.encode("utf-8")
     reply._content_consumed = True
     reply.encoding = "utf-8"
+    if headers:
+        reply.headers.update(headers)
     if location is not None:
         reply.headers["Location"] = location
     return reply
@@ -121,3 +125,74 @@ class EnshanTests(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assert_requests(("GET", SIGN_PAGE))
                 self.persist.assert_not_called()
+
+    def test_tengine_security_header_marks_manual_verify_without_post(self):
+        result = self.run_checkin(
+            response(
+                "<html><body>blocked</body></html>",
+                status=200,
+                headers={"X-Tengine-Error": "denied by http_security_level_rule"},
+            )
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, "manual_verify")
+        self.assertIn("安全验证", result.message)
+        self.assertTrue(result.line().startswith("⚠️ 恩山 账号1:"))
+        self.assert_requests(("GET", SIGN_PAGE))
+        self.persist.assert_not_called()
+
+    def test_already_signed_in_with_suffix_counts_as_success(self):
+        result = self.run_checkin(
+            response(SIGNED_IN_PAGE),
+            response('{"success": false, "message": "您今日已签到，请明天再来"}'),
+        )
+        self.assertTrue(result.ok)
+        self.assertEqual(result.status, "already")
+        self.assertEqual(result.message, "今日已签到")
+        self.assert_requests(("GET", SIGN_PAGE), ("POST", SIGN_API))
+
+    def test_explicit_failure_preserves_sanitized_message_without_cookie_leak(self):
+        result = self.run_checkin(
+            response(SIGNED_IN_PAGE),
+            response('{"success": false, "message": "请先绑定手机 test-auth"}'),
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("请先绑定手机", result.message)
+        self.assertNotIn("test-auth", result.message)
+
+    def test_wecom_markdown_reports_manual_verify_as_warning_not_failure(self):
+        results = [
+            checkin.Result("NodeSeek", 1, True, "success", "签到成功"),
+            checkin.Result("恩山", 1, False, "manual_verify", checkin.ENSHAN_MANUAL_VERIFY_MSG),
+        ]
+        md = checkin._wecom_markdown(results)
+        self.assertIn('成功：<font color="info">1</font>　失败：<font color="warning">0</font>　待人工验证：1', md)
+        self.assertIn("⚠️ **恩山 账号1**", md)
+
+    def test_unexpected_exception_in_run_site_is_isolated(self):
+        self.replies = [RuntimeError("mock-test-auth-secret")]
+        with redirect_stdout(io.StringIO()) as buf:
+            results = checkin.run_site("enshan", [COOKIE], {})
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0].ok)
+        self.assertEqual(results[0].status, "error")
+        self.assertIn("RuntimeError", results[0].message)
+        self.assertNotIn("test-auth", results[0].message)
+        self.assertNotIn("test-auth", buf.getvalue())
+
+    def test_main_exits_zero_when_only_manual_verify_occurs(self):
+        self.replies = [
+            response(
+                CHALLENGE_PAGE,
+                status=200,
+                headers={"X-Tengine-Error": "denied by http_security_level_rule"},
+            )
+        ]
+        env = {
+            "ENSHAN_COOKIE": COOKIE,
+            "CHECKIN_DELAY_MAX": "0",
+        }
+        with patch.dict(checkin.os.environ, env, clear=True):
+            with redirect_stdout(io.StringIO()):
+                code = checkin.main()
+        self.assertEqual(code, 0)

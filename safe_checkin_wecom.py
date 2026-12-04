@@ -64,7 +64,7 @@ except Exception:
     cffi_requests = None
 
 
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -89,7 +89,7 @@ class Result:
     message: str
 
     def line(self) -> str:
-        icon = "✅" if self.ok else "❌"
+        icon = "✅" if self.ok else ("⚠️" if self.status == "manual_verify" else "❌")
         return f"{icon} {self.site} 账号{self.account}: {self.message}"
 
 
@@ -718,30 +718,61 @@ def _extract_formhash(html: str) -> str:
     return ""
 
 
-def _enshan_response_error(response: requests.Response, stage: str) -> str:
+ENSHAN_MANUAL_VERIFY_MSG = "恩山要求完成安全验证，请在官方签到页人工处理"
+
+
+def _enshan_response_error(response: requests.Response, stage: str) -> tuple[str, str]:
+    tengine_error = response.headers.get("X-Tengine-Error", "").strip().lower()
+    if "http_security_level_rule" in tengine_error or (
+        "denied" in tengine_error and "security" in tengine_error
+    ):
+        return "manual_verify", ENSHAN_MANUAL_VERIFY_MSG
+
     text = response.text.lower()
     challenge_markers = (
         "cf_app_waf", "waf-nc-h5-mask", "滑动验证页面", "请完成以下操作，验证您是真人",
     )
     if any(marker in text for marker in challenge_markers):
-        return "恩山要求完成安全验证，请在官方签到页人工处理"
+        return "manual_verify", ENSHAN_MANUAL_VERIFY_MSG
 
     status = response.status_code
     if 300 <= status < 400:
         try:
             target = urlparse(urljoin(ENSHAN_SIGN_PAGE, response.headers.get("Location", "")))
         except ValueError:
-            return f"{stage}返回无效重定向（HTTP {status}）"
+            return "redirect", f"{stage}返回无效重定向（HTTP {status}）"
         if target.scheme == "https" and target.hostname == OFFICIAL_HOSTS["enshan"]:
             query = parse_qs(target.query)
             if target.path.endswith("/member.php") and query.get("mod") == ["logging"]:
-                return "恩山登录已失效，请更新 Cookie"
-        return f"{stage}遇到重定向（HTTP {status}）"
+                return "cookie_invalid", "恩山登录已失效，请更新 Cookie"
+        return "redirect", f"{stage}遇到重定向（HTTP {status}）"
     if status == 401:
-        return "恩山登录已失效，请更新 Cookie"
+        return "cookie_invalid", "恩山登录已失效，请更新 Cookie"
     if status != 200:
-        return f"{stage}返回 HTTP {status}"
-    return ""
+        return "http_error", f"{stage}返回 HTTP {status}"
+    return "", ""
+
+
+def _sanitize_enshan_message(raw: object, cookie: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", str(raw or ""))
+    text = compact_text(text, limit=120)
+    if not text:
+        return ""
+    for part in cookie.split(";"):
+        _, sep, value = part.partition("=")
+        secret = value.strip()
+        if sep and len(secret) >= 6 and secret in text:
+            text = text.replace(secret, "***")
+    return compact_text(text, limit=120)
+
+
+def _is_enshan_already_signed(message: str) -> bool:
+    if not message:
+        return False
+    negations = ("未签到", "没有签到", "没签到", "未成功", "失败", "错误", "无效", "过期", "请先登录", "尚未登录")
+    if any(token in message for token in negations):
+        return False
+    return bool(re.search(r"(?:今天|今日|您)?(?:已经|已)签到", message))
 
 
 class EnshanClient:
@@ -762,7 +793,7 @@ class EnshanClient:
             self.cookie = _cookie_upsert(self.cookie, f"{k}={v}")
         self.session.headers["Cookie"] = self.cookie
 
-    def prepare(self) -> tuple[bool, str]:
+    def prepare(self) -> tuple[bool, str, str]:
         headers = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Referer": ENSHAN_FORUM,
@@ -772,13 +803,13 @@ class EnshanClient:
                 response = requests_call(
                     self.session, "GET", url, "enshan", headers=headers, allow_redirects=False,
                 )
-                problem = _enshan_response_error(response, "恩山签到页")
+                err_status, problem = _enshan_response_error(response, "恩山签到页")
                 if problem:
-                    return False, problem
+                    return False, err_status, problem
 
                 user_id = re.search(r"""\bdiscuz_uid\s*=\s*['"]?(\d+)""", response.text)
                 if user_id and not user_id.group(1).lstrip("0"):
-                    return False, "恩山当前未登录，请更新 Cookie"
+                    return False, "cookie_invalid", "恩山当前未登录，请更新 Cookie"
 
                 has_logout_link = re.search(
                     r"""href\s*=\s*['"][^'"]*member\.php\?[^'"]*\baction=logout\b""",
@@ -789,15 +820,15 @@ class EnshanClient:
                     self.formhash = _extract_formhash(response.text)
                     if self.formhash:
                         self._merge_response_cookies(response)
-                        return True, "ok"
+                        return True, "ok", "ok"
         except requests.RequestException as exc:
-            return False, f"读取恩山签到页失败（{type(exc).__name__}）"
-        return False, "未能在恩山页面确认已登录状态和签到表单"
+            return False, "error", f"读取恩山签到页失败（{type(exc).__name__}）"
+        return False, "fail", "未能在恩山页面确认已登录状态和签到表单"
 
-    def sign(self) -> tuple[bool, str]:
-        ok, msg = self.prepare()
+    def sign(self) -> tuple[bool, str, str]:
+        ok, status, msg = self.prepare()
         if not ok:
-            return False, msg
+            return False, status, msg
 
         headers = {
             "Accept": "application/json, text/javascript, */*; q=0.01",
@@ -812,29 +843,31 @@ class EnshanClient:
                 headers=headers, data={"formhash": self.formhash}, allow_redirects=False,
             )
         except requests.RequestException as exc:
-            return False, f"恩山签到请求失败（{type(exc).__name__}）"
+            return False, "error", f"恩山签到请求失败（{type(exc).__name__}）"
 
-        problem = _enshan_response_error(response, "恩山签到接口")
+        err_status, problem = _enshan_response_error(response, "恩山签到接口")
         if problem:
-            return False, problem
+            return False, err_status, problem
         try:
             data = response.json()
         except ValueError:
-            return False, "恩山签到结果无法确认"
+            return False, "fail", "恩山签到结果无法确认"
         if not isinstance(data, dict):
-            return False, "恩山签到结果无法确认"
+            return False, "fail", "恩山签到结果无法确认"
 
-        message = str(data.get("message") or "").strip()
-        if re.fullmatch(r"(?:您)?(?:今天|今日)?(?:已经|已)签到(?:过)?(?:了)?[。！!.]?", message):
+        message = _sanitize_enshan_message(data.get("message"), self.cookie)
+        if _is_enshan_already_signed(message):
             self._merge_response_cookies(response)
-            return True, "今日已签到"
+            return True, "already", "今日已签到"
         success = data.get("success")
         if success is True or ("success" not in data and data.get("status") in (1, "1", "success")):
             self._merge_response_cookies(response)
-            return True, "签到成功"
+            return True, "success", "签到成功"
         if success is False:
-            return False, "恩山签到接口返回失败"
-        return False, "恩山签到结果无法确认"
+            detail = f"：{message}" if message else ""
+            return False, "fail", f"恩山签到接口返回失败{detail}"
+        detail = f"：{message}" if message else ""
+        return False, "fail", f"恩山签到结果无法确认{detail}"
 
     def close(self):
         self.session.close()
@@ -845,10 +878,10 @@ def enshan_checkin(cookie: str, account: int, state: Optional[dict] = None) -> R
     runtime_cookie = _enshan_cookie_for_run(cookie, account, state)
     client = EnshanClient(runtime_cookie)
     try:
-        ok, msg = client.sign()
+        ok, status, msg = client.sign()
         if ok:
             _persist_enshan_cookie(cookie, client.cookie, account, state)
-        return Result("恩山", account, ok, "success" if ok else "fail", msg)
+        return Result("恩山", account, ok, status, msg)
     finally:
         client.close()
 
@@ -859,13 +892,16 @@ def _wecom_markdown(results: Iterable[Result]) -> str:
     items = list(results)
     already = sum(1 for r in items if isinstance(r, V2EXResult) and r.status == "already")
     pending = sum(1 for r in items if isinstance(r, V2EXResult) and r.status == "pending")
+    manual_verify = sum(1 for r in items if not r.ok and r.status == "manual_verify")
     ok_count = sum(1 for r in items if r.ok) - already
-    fail_count = sum(1 for r in items if not r.ok) - pending
+    fail_count = sum(1 for r in items if not r.ok) - pending - manual_verify
     summary = f'> 成功：<font color="info">{ok_count}</font>　失败：<font color="warning">{fail_count}</font>'
     if already:
         summary += f"　已领取：{already}"
     if pending:
         summary += f"　待确认：{pending}"
+    if manual_verify:
+        summary += f"　待人工验证：{manual_verify}"
     lines = ["## 🔐 Safe Check-in", summary, ""]
     for r in items:
         if isinstance(r, V2EXResult):
@@ -874,7 +910,7 @@ def _wecom_markdown(results: Iterable[Result]) -> str:
             lines.append("")
             continue
         color = "info" if r.ok else "warning"
-        status = "✅" if r.ok else "❌"
+        status = "✅" if r.ok else ("⚠️" if r.status == "manual_verify" else "❌")
         # r.message is sanitized and never contains Cookie/Token values.
         lines.append(f"{status} **{r.site} 账号{r.account}**：<font color=\"{color}\">{compact_text(r.message, 180)}</font>")
     content = "\n".join(lines)
@@ -941,7 +977,10 @@ def run_site(site: str, cookies: list[str], state: Optional[dict] = None) -> lis
             except Exception as exc:
                 result = V2EXResult("V2EX", idx, False, "error", f"账号处理异常（{type(exc).__name__}）")
         elif site == "enshan":
-            result = enshan_checkin(cookie, idx, state)
+            try:
+                result = enshan_checkin(cookie, idx, state)
+            except Exception as exc:
+                result = Result("恩山", idx, False, "error", f"账号处理异常（{type(exc).__name__}）")
         else:
             raise ValueError(site)
         out.append(result)
@@ -978,7 +1017,7 @@ def main() -> int:
 
     wecom_notify(results)
 
-    failed = [r for r in results if not r.ok]
+    failed = [r for r in results if not r.ok and r.status != "manual_verify"]
     return 1 if failed else 0
 
 
