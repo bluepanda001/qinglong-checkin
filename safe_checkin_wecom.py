@@ -64,7 +64,7 @@ except Exception:
     cffi_requests = None
 
 
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -912,7 +912,10 @@ def _wecom_markdown(results: Iterable[Result]) -> str:
         color = "info" if r.ok else "warning"
         status = "✅" if r.ok else ("⚠️" if r.status == "manual_verify" else "❌")
         # r.message is sanitized and never contains Cookie/Token values.
-        lines.append(f"{status} **{r.site} 账号{r.account}**：<font color=\"{color}\">{compact_text(r.message, 180)}</font>")
+        line = f"{status} **{r.site} 账号{r.account}**：<font color=\"{color}\">{compact_text(r.message, 180)}</font>"
+        if r.site == "恩山" and not r.ok and r.status == "manual_verify":
+            line += f"（[前往官方签到页]({ENSHAN_SIGN_PAGE})）"
+        lines.append(line)
     content = "\n".join(lines)
     # 企业微信机器人 markdown 内容有长度限制；按字符保守截断。
     if len(content) > 3800:

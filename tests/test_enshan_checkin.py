@@ -168,6 +168,7 @@ class EnshanTests(unittest.TestCase):
         md = checkin._wecom_markdown(results)
         self.assertIn('成功：<font color="info">1</font>　失败：<font color="warning">0</font>　待人工验证：1', md)
         self.assertIn("⚠️ **恩山 账号1**", md)
+        self.assertIn(f"[前往官方签到页]({SIGN_PAGE})", md)
 
     def test_unexpected_exception_in_run_site_is_isolated(self):
         self.replies = [RuntimeError("mock-test-auth-secret")]
